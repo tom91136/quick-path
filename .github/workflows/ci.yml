@@ -1,0 +1,199 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: coursier/cache-action@v9
+      - uses: VirtusLab/scala-cli-setup@v1.19.0
+        with:
+          power: true
+          scala-cli-version: 1.19.0
+
+      - name: Check formatting
+        run: scala-cli fmt . --check
+
+      - name: Check Scalafix
+        run: |
+          scala-cli fix --check --enable-built-in=false . --platform jvm --scala 3.3.7
+          scala-cli fix --check --enable-built-in=false . --platform scala-native --scala 3.3.7
+
+      - name: Compile README examples
+        run: >-
+          scala-cli compile --markdown README.md --scala 3.3.7
+          -cp "$(scala-cli compile . --platform jvm --scala 3.3.7 --print-classpath)"
+
+  test-jvm:
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - ubuntu-26.04
+          - ubuntu-26.04-arm
+        jvm:
+          - 17
+          - 21
+          - 25
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: coursier/cache-action@v9
+      - uses: VirtusLab/scala-cli-setup@v1.19.0
+        with:
+          power: true
+          scala-cli-version: 1.19.0
+
+      - name: Run unit tests on JVM ${{ matrix.jvm }}
+        run: scala-cli test . --platform jvm --scala 3.3.7 --jvm ${{ matrix.jvm }}
+
+  test-native:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-26.04
+            full: true
+          - os: ubuntu-26.04-arm
+            full: true
+          - os: macos-26
+            full: true
+          - os: windows-2025
+            full: false
+          - os: windows-11-arm
+            full: false
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: coursier/cache-action@v9
+      - uses: VirtusLab/scala-cli-setup@v1.19.0
+        with:
+          power: true
+          scala-cli-version: 1.19.0
+
+      - name: Upgrade LLVM on windows-2025
+        if: matrix.os == 'windows-2025'
+        run: choco upgrade llvm -y --no-progress
+
+      - name: Write vendored-digest smoke test
+        if: ${{ !matrix.full }}
+        shell: bash
+        run: |
+          cat <<'EOF' > "$RUNNER_TEMP/smoke.scala"
+          import net.kurobako.paths.*
+          @main def smoke(): Unit = {
+            val file = temp.file("quick-path")
+            try {
+              file.writeString("abc")
+              assert(file.sha256() == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+            } finally {
+              val _ = file.delete()
+            }
+          }
+          EOF
+
+      - name: Run vendored-digest smoke test
+        if: ${{ !matrix.full }}
+        run: scala-cli run project.scala src/main/scala "${{ runner.temp }}/smoke.scala" --platform scala-native --scala 3.3.7
+
+      - name: Link a minimal Scala Native consumer
+        if: ${{ matrix.full }}
+        run: >-
+          scala-cli run project.scala src/main/scala
+          --platform scala-native --scala 3.3.7
+          -e 'import net.kurobako.paths.*; println(path"native-no-digest")'
+
+      - name: Run unit tests on Scala Native
+        if: ${{ matrix.full }}
+        run: scala-cli test . --platform scala-native --scala 3.3.7
+
+  validate-publish:
+    needs:
+      - check
+      - test-jvm
+      - test-native
+    if: github.event_name != 'push' || !startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: coursier/cache-action@v9
+      - uses: VirtusLab/scala-cli-setup@v1.19.0
+        with:
+          power: true
+          scala-cli-version: 1.19.0
+
+      - name: Validate publish artifacts without uploading
+        run: |
+          repo="${RUNNER_TEMP}/publish-check"
+          mkdir -p "$repo"
+          scala-cli publish project.scala src/main/scala --platform jvm --ci=false \
+            --publish-repository "$repo" --project-version 0.0.0-SNAPSHOT --signer none --doc
+          scala-cli publish project.scala src/main/scala --platform scala-native --ci=false \
+            --publish-repository "$repo" --project-version 0.0.0-SNAPSHOT --signer none --doc
+
+      - name: Verify packaged Native sources and license
+        shell: bash
+        run: |
+          repo="${RUNNER_TEMP}/publish-check"
+          jvm_jar="$repo/net/kurobako/quick-path_3/0.0.0-SNAPSHOT/quick-path_3-0.0.0-SNAPSHOT.jar"
+          native_jar="$repo/net/kurobako/quick-path_native0.5_3/0.0.0-SNAPSHOT/quick-path_native0.5_3-0.0.0-SNAPSHOT.jar"
+          test -f "$jvm_jar"
+          test -f "$native_jar"
+          ! jar tf "$jvm_jar" | grep -q 'sample/Example'
+          jar tf "$native_jar" | grep -q 'scala-native/net/kurobako/native_file_store.c'
+          jar tf "$native_jar" | grep -q 'scala-native/net/kurobako/quick_path_digest.c'
+          jar tf "$native_jar" | grep -q 'scala-native/net/kurobako/vendor/bearssl/sha2big.c'
+          jar tf "$native_jar" | grep -q 'META-INF/LICENSES/BearSSL.txt'
+
+  publish:
+    needs:
+      - check
+      - test-jvm
+      - test-native
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: coursier/cache-action@v9
+      - uses: VirtusLab/scala-cli-setup@v1.19.0
+        with:
+          power: true
+          scala-cli-version: 1.19.0
+
+      - name: Publish JVM artifact to Maven Central
+        run: scala-cli publish project.scala src/main/scala --platform jvm --ci --doc
+        env:
+          PUBLISH_USER: ${{ secrets.PUBLISH_USER }}
+          PUBLISH_PASSWORD: ${{ secrets.PUBLISH_PASSWORD }}
+          PUBLISH_SECRET_KEY: ${{ secrets.PUBLISH_SECRET_KEY }}
+          PUBLISH_SECRET_KEY_PASSWORD: ${{ secrets.PUBLISH_SECRET_KEY_PASSWORD }}
+
+      - name: Publish Scala Native artifact to Maven Central
+        run: scala-cli publish project.scala src/main/scala --platform scala-native --ci --doc
+        env:
+          PUBLISH_USER: ${{ secrets.PUBLISH_USER }}
+          PUBLISH_PASSWORD: ${{ secrets.PUBLISH_PASSWORD }}
+          PUBLISH_SECRET_KEY: ${{ secrets.PUBLISH_SECRET_KEY }}
+          PUBLISH_SECRET_KEY_PASSWORD: ${{ secrets.PUBLISH_SECRET_KEY_PASSWORD }}

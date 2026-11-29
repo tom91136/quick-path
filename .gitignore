@@ -1,0 +1,17 @@
+# Scala CLI and build tools
+.bsp/
+.metals/
+.scala-build/
+target/
+*.class
+
+# IDEs and editors
+.idea/
+.vscode/
+
+# Generated documentation
+scala-doc/
+
+# Logs and operating-system files
+*.log
+.DS_Store
